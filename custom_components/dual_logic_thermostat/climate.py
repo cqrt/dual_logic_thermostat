@@ -7,15 +7,16 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.climate import (
-    ClimateEntity,
     ClimateEntityFeature,
     HVACAction,
     HVACMode,
+    RestoreClimate,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     ATTR_ENTITY_ID,
     ATTR_TEMPERATURE,
+    ATTR_UNIT_OF_MEASUREMENT,
     CONF_NAME,
     SERVICE_TURN_OFF,
     SERVICE_TURN_ON,
@@ -31,7 +32,7 @@ from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_interval,
 )
-from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import (
     CONF_COLD_TOLERANCE,
@@ -87,7 +88,7 @@ async def async_setup_entry(
     )
 
 
-class SmartThermostat(ClimateEntity, RestoreEntity):
+class SmartThermostat(RestoreClimate):
     """Smart Thermostat with independent heating and cooling setpoints."""
 
     _attr_should_poll = False
@@ -224,6 +225,32 @@ class SmartThermostat(ClimateEntity, RestoreEntity):
         state = self.hass.states.get(entity_id)
         return state is not None and state.state == STATE_ON
 
+    def _sensor_temperature_celsius(self, state: State) -> float | None:
+        """Convert a sensor reading to the thermostat's native unit."""
+        unit = state.attributes.get(ATTR_UNIT_OF_MEASUREMENT)
+        if unit is None:
+            _LOGGER.warning(
+                "Temperature sensor %s has no unit_of_measurement",
+                self._sensor_entity_id,
+            )
+            return None
+
+        try:
+            return TemperatureConverter.convert(
+                float(state.state),
+                unit,
+                UnitOfTemperature.CELSIUS,
+            )
+        except (TypeError, ValueError):
+            _LOGGER.warning(
+                "Could not convert temperature from sensor %s "
+                "(value=%s, unit=%s)",
+                self._sensor_entity_id,
+                state.state,
+                unit,
+            )
+            return None
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -231,17 +258,13 @@ class SmartThermostat(ClimateEntity, RestoreEntity):
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
 
-        # Restore previous state
+        # Restore the HVAC mode and non-temperature attributes from the last state.
         if (last_state := await self.async_get_last_state()) is not None:
             if last_state.state in [m.value for m in HVACMode]:
                 restored_mode = HVACMode(last_state.state)
                 if restored_mode in self._hvac_modes:
                     self._attr_hvac_mode = restored_mode
             attrs = last_state.attributes
-            if (low := attrs.get("target_temp_low")) is not None:
-                self._attr_target_temperature_low = float(low)
-            if (high := attrs.get("target_temp_high")) is not None:
-                self._attr_target_temperature_high = float(high)
             if (last := attrs.get("last_hvac_mode")) is not None:
                 try:
                     restored = HVACMode(last)
@@ -249,6 +272,21 @@ class SmartThermostat(ClimateEntity, RestoreEntity):
                         self._last_hvac_mode = restored
                 except ValueError:
                     pass
+
+        # Restore targets in the entity's native unit (Celsius).
+        if (
+            last_climate_data := await self.async_get_last_climate_data(
+                validate_range=True
+            )
+        ) is not None:
+            if last_climate_data.native_target_temperature_low is not None:
+                self._attr_target_temperature_low = (
+                    last_climate_data.native_target_temperature_low
+                )
+            if last_climate_data.native_target_temperature_high is not None:
+                self._attr_target_temperature_high = (
+                    last_climate_data.native_target_temperature_high
+                )
 
         # Track sensor
         self.async_on_remove(
@@ -277,10 +315,7 @@ class SmartThermostat(ClimateEntity, RestoreEntity):
         # Seed current temperature
         sensor_state = self.hass.states.get(self._sensor_entity_id)
         if sensor_state and sensor_state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-            try:
-                self._cur_temp = float(sensor_state.state)
-            except (ValueError, TypeError):
-                pass
+            self._cur_temp = self._sensor_temperature_celsius(sensor_state)
 
         await self._async_control()
 
@@ -293,10 +328,10 @@ class SmartThermostat(ClimateEntity, RestoreEntity):
         new_state: State | None = event.data.get("new_state")
         if new_state is None or new_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             return
-        try:
-            self._cur_temp = float(new_state.state)
-        except (ValueError, TypeError):
+        temperature = self._sensor_temperature_celsius(new_state)
+        if temperature is None:
             return
+        self._cur_temp = temperature
         self.async_write_ha_state()
         self.hass.async_create_task(self._async_control())
 
